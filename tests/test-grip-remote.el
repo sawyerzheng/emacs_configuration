@@ -1,0 +1,166 @@
+;;; test-grip-remote.el --- Tests for init-grip-remote -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Run with:
+;;   emacs -Q --batch -L ~/.conf.d -L <grip-mode-build-dir> \
+;;     -l ~/.conf.d/tests/test-grip-remote.el \
+;;     -f ert-run-tests-batch-and-exit
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'init-grip-remote)
+(require 'grip-mode)
+
+;; Make the rpc test meaningful when tramp-rpc is on the load path.
+(condition-case nil
+    (require 'tramp-rpc)
+  (error nil))
+
+;;; Parsing helpers
+
+(ert-deftest my-grip-parse-remote-port ()
+  (should (= 34903
+             (my/grip--parse-remote-port
+              "🚀 Starting server: http://127.0.0.1:34903/test.md")))
+  (should (= 6419
+             (my/grip--parse-remote-port
+              "http://127.0.0.1:6419/README.md\nmore output")))
+  (should-not (my/grip--parse-remote-port "no port here"))
+  (should-not (my/grip--parse-remote-port nil)))
+
+(ert-deftest my-grip-unique-process-name ()
+  (let ((name (my/grip--unique-process-name "grip-test")))
+    (should (string-prefix-p "grip-test-" name))
+    (should-not (get-process name))))
+
+;;; SSH spec
+
+(ert-deftest my-grip-ssh-spec-ssh ()
+  (should (equal (my/grip--ssh-spec "/ssh:example:/tmp/")
+                 '("example" nil nil))))
+
+(ert-deftest my-grip-ssh-spec-user-port ()
+  (should (equal (my/grip--ssh-spec "/ssh:user@example#2022:/tmp/")
+                 '("example" "user" "2022"))))
+
+(ert-deftest my-grip-ssh-spec-rpc ()
+  (skip-unless (assoc "rpc" tramp-methods))
+  (should (equal (my/grip--ssh-spec "/rpc:release66:/tmp/")
+                 '("release66" nil nil))))
+
+(ert-deftest my-grip-ssh-spec-rejects-docker ()
+  (should-error (my/grip--ssh-spec "/docker:container:/tmp/")
+                :type 'user-error))
+
+(ert-deftest my-grip-ssh-spec-rejects-hop ()
+  (should-error (my/grip--ssh-spec "/ssh:host1|sudo:root@host2:/tmp/")
+                :type 'user-error))
+
+;;; Remote program resolution
+
+(ert-deftest my-grip-remote-program-absolute ()
+  (let ((my/grip-remote-go-grip-command "/opt/go-grip"))
+    (should (equal (my/grip--remote-program "/ssh:example:/tmp/")
+                   "/opt/go-grip"))
+    (should (equal (my/grip--remote-program-tramp-path "/ssh:example:/tmp/")
+                   "/ssh:example:/opt/go-grip"))))
+
+(ert-deftest my-grip-remote-program-bare ()
+  (let ((my/grip-remote-go-grip-command "go-grip"))
+    (should (equal (my/grip--remote-program "/ssh:example:/tmp/")
+                   "go-grip"))
+    (should-not (my/grip--remote-program-tramp-path "/ssh:example:/tmp/"))
+    (should (my/grip--remote-executable-p "/ssh:example:/tmp/"))))
+
+;;; Ports and backend selection
+
+(ert-deftest my-grip-find-free-local-port ()
+  (let ((port (my/grip--find-free-local-port)))
+    (should (integerp port))
+    (should (> port 0))
+    (should (<= port 65535))))
+
+(ert-deftest my-grip-use-port-map-p ()
+  (with-temp-buffer
+    (setq buffer-file-name "/ssh:example:/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'port-map))
+      (should (my/grip--use-port-map-p)))
+    (let ((my/grip-remote-preview-backend 'staging))
+      (should-not (my/grip--use-port-map-p)))
+    (setq buffer-file-name "/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'port-map))
+      (should-not (my/grip--use-port-map-p)))))
+
+;;; Sessions and dispatch
+
+(ert-deftest my-grip-session-for ()
+  (let* ((session (list (current-buffer) 'tunnel-process 'remote-process))
+         (my/grip--port-map-sessions (list session)))
+    (should (eq (my/grip--session-for 'tunnel-process) session))
+    (should (eq (my/grip--session-for 'remote-process) session))
+    (should-not (my/grip--session-for 'other-process))))
+
+(ert-deftest my-grip-start-advice-dispatches-port-map ()
+  (with-temp-buffer
+    (setq buffer-file-name "/ssh:example:/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'port-map)
+          (called nil))
+      (cl-letf (((symbol-function 'my/grip--start-port-map)
+                 (lambda () (setq called 'port-map)))
+                ((symbol-function 'grip-stop-preview)
+                 (lambda () nil)))
+        (my/grip-start-preview-advice
+         (lambda (&rest _) (setq called 'staging)))
+        (should (eq called 'port-map))))))
+
+(ert-deftest my-grip-start-advice-dispatches-staging ()
+  (with-temp-buffer
+    (setq buffer-file-name "/ssh:example:/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'staging)
+          (called nil))
+      (my/grip-start-preview-advice
+       (lambda (&rest _) (setq called 'staging)))
+      (should (eq called 'staging)))))
+
+(ert-deftest my-grip-start-advice-falls-back ()
+  (with-temp-buffer
+    (setq buffer-file-name "/ssh:example:/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'port-map)
+          (my/grip-remote-port-map-fallback t)
+          (called nil))
+      (cl-letf (((symbol-function 'my/grip--start-port-map)
+                 (lambda () (user-error "boom")))
+                ((symbol-function 'grip-stop-preview)
+                 (lambda () nil)))
+        (my/grip-start-preview-advice
+         (lambda (&rest _) (setq called 'staging)))
+        (should (eq called 'staging))))))
+
+(ert-deftest my-grip-start-advice-no-fallback ()
+  (with-temp-buffer
+    (setq buffer-file-name "/ssh:example:/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'port-map)
+          (my/grip-remote-port-map-fallback nil))
+      (cl-letf (((symbol-function 'my/grip--start-port-map)
+                 (lambda () (user-error "boom")))
+                ((symbol-function 'grip-stop-preview)
+                 (lambda () nil)))
+        (should-error
+         (my/grip-start-preview-advice (lambda (&rest _) nil))
+         :type 'user-error)))))
+
+(ert-deftest my-grip-set-remote-backend ()
+  (let ((my/grip-remote-preview-backend 'port-map))
+    (my/grip--set-remote-preview-backend 'staging)
+    (should (eq my/grip-remote-preview-backend 'staging)))
+  (with-temp-buffer
+    (let ((my/grip-remote-preview-backend 'port-map))
+      (my/grip--set-remote-preview-backend 'staging t)
+      (should (eq (buffer-local-value
+                   'my/grip-remote-preview-backend (current-buffer))
+                  'staging)))))
+
+(provide 'test-grip-remote)
+;;; test-grip-remote.el ends here

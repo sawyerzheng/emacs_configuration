@@ -7,9 +7,9 @@
   :config
   (setq grip-command 'go-grip)
   (setq grip-preview-use-webkit nil)
-  (setq grip-github-user "sawyerzheng")
-  (setq grip-github-password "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")
-  (load-file "~/org/private/grip-setup.el")
+  ;; go-grip does not use GitHub credentials.  If you ever switch to the
+  ;; Python `grip' command, read credentials from auth-source instead of
+  ;; hardcoding them here.
   ;; * to support dark theme
   ;; uv tool install git+https://github.com/joeyespo/grip
   (setq my/grip-theme "dark") ;; light or dark
@@ -166,5 +166,7 @@
 (with-eval-after-load 'grip-mode
   (unless (advice-member-p #'my/grip-org-to-md-advice 'grip-org-to-md)
     (advice-add 'grip-org-to-md :around #'my/grip-org-to-md-advice)))
+
+(require 'init-grip-remote)
 
 (provide 'init-grip)
