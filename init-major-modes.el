@@ -52,6 +52,8 @@
 (add-to-list 'auto-mode-alist
              '(".env\\'" . conf-mode))
 (add-to-list 'auto-mode-alist
+             '(".env.example\\'" . conf-mode))
+(add-to-list 'auto-mode-alist
              '(".envrc\\'" . conf-mode))
 
 (use-package markdown-mode
