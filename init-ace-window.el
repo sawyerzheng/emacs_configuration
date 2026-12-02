@@ -49,6 +49,42 @@
   (custom-set-faces
    '(aw-leading-char-face ((t (:foreground "white" :background "red"
                                :weight bold :height 2.0 :box (:line-width 5 :color "red"))))))
+
+  ;; pdf-tools 的 pdf-view-roll-minor-mode 把每页显示成一个带
+  ;; `display' 图片属性的 overlay；EAF 则用 reparent 的 Qt 窗口覆盖
+  ;; 整个正文区域。ace-window 默认把标签写进 buffer 文本，在这两种
+  ;; 窗口里会被页图 / Qt 窗口遮住。这里只对这两类窗口改用 posframe
+  ;; 子框架显示标签，普通 buffer 保持原来的 overlay 行为。
+  (when (and (require 'posframe nil t)
+             (require 'ace-window-posframe nil t))
+    (defun my/aw-posframe-poshandler-window-top-left (info)
+      "把 posframe 放在窗口正文区左上角。"
+      (let ((edges (window-inside-pixel-edges (plist-get info :parent-window))))
+        (cons (car edges) (cadr edges))))
+
+    (setq aw-posframe-position-handler
+          #'my/aw-posframe-poshandler-window-top-left)
+
+    (defun my/aw-lead-overlay (path leaf)
+      "在 PDF/EAF 窗口用 posframe 显示标签，其余窗口保持原 overlay 行为。"
+      (let* ((window (cdr leaf))
+             (buffer (window-buffer window)))
+        (if (and (display-graphic-p (window-frame window))
+                 (posframe-workable-p)
+                 (with-current-buffer buffer
+                   (or (derived-mode-p 'pdf-view-mode)
+                       (derived-mode-p 'eaf-mode))))
+            (aw--lead-overlay-posframe path leaf)
+          (aw--lead-overlay path leaf))))
+
+    (defun my/aw-remove-leading-chars ()
+      "同时清理普通 overlay 与 posframe 两种标签。"
+      (aw--remove-leading-chars)
+      (aw--remove-leading-chars-posframe))
+
+    (setq aw--lead-overlay-fn #'my/aw-lead-overlay)
+    (setq aw--remove-leading-chars-fn #'my/aw-remove-leading-chars))
+
   (defun my/ace-window--not-ignore-treemacs-mode-help-fn ()
     "delete treemacs-mode from `aw-ignored-buffers'"
     (setq aw-ignored-buffers (delq 'treemacs-mode aw-ignored-buffers)))
