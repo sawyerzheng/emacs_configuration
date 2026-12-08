@@ -6,7 +6,7 @@
   :bind ([remap markdown-preview] . grip-mode)
   :config
   (setq grip-command 'go-grip)
-  (setq grip-preview-use-webkit nil)
+  (setq grip-preview-in-webkit nil)
   ;; go-grip does not use GitHub credentials.  If you ever switch to the
   ;; Python `grip' command, read credentials from auth-source instead of
   ;; hardcoding them here.
@@ -168,5 +168,6 @@
     (advice-add 'grip-org-to-md :around #'my/grip-org-to-md-advice)))
 
 (require 'init-grip-remote)
+(require 'init-grip-preview)
 
 (provide 'init-grip)
