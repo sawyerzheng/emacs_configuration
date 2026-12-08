@@ -21,6 +21,9 @@
 ;;   - Non-interactive SSH access to the TRAMP host (key or ssh-agent).
 ;;   - TRAMP method rpc/ssh/scp/sftp without a multi-hop chain.
 ;;
+;; SSH tunnel lifecycle is delegated to tramp-ssh.el; this file only
+;; adapts grip-mode's preview/session state.
+;;
 ;; Switch with `my/grip-toggle-remote-preview-backend' (C-u for a buffer-local
 ;; choice).  If port-map cannot start, it falls back to staging when
 ;; `my/grip-remote-port-map-fallback' is non-nil.
@@ -35,6 +38,7 @@
 
 (require 'subr-x)
 (require 'tramp)
+(require 'tramp-ssh)
 
 (defgroup my/grip nil
   "Remote preview options for grip-mode."
@@ -69,8 +73,8 @@ When nil, port-map errors are signalled to the caller instead."
   :group 'my/grip)
 
 (defcustom my/grip-remote-debug nil
-  "Keep remote process and SSH tunnel output buffers.
-Useful when diagnosing a failed port-map preview."
+  "Keep the remote go-grip output buffer.
+Tunnel buffers are controlled by `tramp-ssh-debug'."
   :type 'boolean
   :group 'my/grip)
 
@@ -97,13 +101,14 @@ Useful when diagnosing a failed port-map preview."
 
 (defvar-local my/grip--port-map-active nil)
 (defvar-local my/grip--port-map-tunnel nil)
+(defvar-local my/grip--port-map-guard nil)
 (defvar-local my/grip--port-map-remote-process nil)
 (defvar-local my/grip--port-map-remote-port nil)
 (defvar-local my/grip--port-map-local-port nil)
 (defvar-local my/grip--port-map-stopping nil)
 
 (defvar my/grip--port-map-sessions nil
-  "List of active port-map sessions: (BUFFER TUNNEL REMOTE-PROCESS).")
+  "List of active port-map sessions: (BUFFER TUNNEL GUARD REMOTE-PROCESS).")
 
 (defvar my/grip--version-cache (make-hash-table :test #'equal)
   "Cache of remote go-grip versions keyed by (PREFIX COMMAND).")
@@ -117,13 +122,18 @@ Useful when diagnosing a failed port-map preview."
             (setq name (format "%s-%d" prefix (setq index (1+ index))))))
     name))
 
-(defun my/grip--process-output (proc)
-  "Return the captured output of PROC, or nil."
-  (let ((buffer (and proc (process-buffer proc))))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (string-trim
-         (buffer-substring-no-properties (point-min) (point-max)))))))
+(defun my/grip--process-output (object)
+  "Return captured output for a process or `tramp-ssh-tunnel' handle."
+  (cond
+   ((tramp-ssh-tunnel-p object)
+    (tramp-ssh-tunnel-output object))
+   ((processp object)
+    (let ((buffer (process-buffer object)))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (string-trim
+           (buffer-substring-no-properties (point-min) (point-max)))))))
+   (t nil)))
 
 (defun my/grip--parse-remote-port (text)
   "Return the port reported by go-grip in TEXT, or nil."
@@ -142,69 +152,33 @@ Useful when diagnosing a failed port-map preview."
 
 (defun my/grip--find-free-local-port ()
   "Return a free TCP port on 127.0.0.1."
-  (let ((probe (make-network-process
-                :name (my/grip--unique-process-name "grip-port-probe")
-                :server t
-                :host "127.0.0.1"
-                :service 0
-                :family 'ipv4
-                :noquery t)))
-    (unwind-protect
-        (process-contact probe :service)
-      (delete-process probe))))
+  (tramp-ssh-find-free-local-port))
 
 ;;; TRAMP and remote go-grip helpers.
 
 (defun my/grip--ssh-spec (remote-dir)
   "Return (HOST USER PORT) for REMOTE-DIR.
 Signal a user error when the TRAMP method cannot be reached over SSH."
-  (let* ((vec (tramp-dissect-file-name remote-dir))
-         (method (tramp-file-name-method vec))
-         (hop (tramp-file-name-hop vec))
-         (host (tramp-file-name-host vec))
-         (user (tramp-file-name-user vec))
-         (port (tramp-file-name-port vec)))
-    (unless (member method '("rpc" "ssh" "scp" "sftp"))
-      (user-error
-       "grip port-map: TRAMP method `%s' is not SSH-reachable" method))
-    (when hop
-      (user-error "grip port-map: multi-hop TRAMP files are not supported"))
-    (when (or (null host) (string-empty-p host))
-      (user-error "grip port-map: TRAMP host is missing"))
-    (list host user port)))
+  (let ((target (tramp-ssh-target-from-path remote-dir)))
+    (list (tramp-ssh-target-host target)
+          (tramp-ssh-target-user target)
+          (tramp-ssh-target-port target))))
 
 (defun my/grip--remote-program (remote-dir)
   "Return the remote program name for REMOTE-DIR.
 The result has no TRAMP prefix, so it can be passed to
 `start-file-process' and `process-file'."
-  (let ((command my/grip-remote-go-grip-command)
-        (prefix (file-remote-p remote-dir)))
-    (cond
-     ((string-prefix-p "~" command)
-      (file-local-name (expand-file-name (concat prefix command))))
-     ((file-name-absolute-p command)
-      command)
-     (t
-      command))))
+  (tramp-ssh-remote-command remote-dir my/grip-remote-go-grip-command))
 
 (defun my/grip--remote-program-tramp-path (remote-dir)
   "Return the TRAMP file name of the remote go-grip, or nil for a bare name."
-  (let ((command my/grip-remote-go-grip-command)
-        (prefix (file-remote-p remote-dir)))
-    (cond
-     ((string-prefix-p "~" command)
-      (expand-file-name (concat prefix command)))
-     ((file-name-absolute-p command)
-      (concat prefix command))
-     (t
-      nil))))
+  (tramp-ssh-remote-command-file remote-dir my/grip-remote-go-grip-command))
 
 (defun my/grip--remote-executable-p (remote-dir)
   "Return non-nil when the remote go-grip is executable.
 A bare command name is assumed to be resolvable through the remote PATH."
-  (let ((path (my/grip--remote-program-tramp-path remote-dir)))
-    (or (null path)
-        (file-executable-p path))))
+  (tramp-ssh-remote-command-executable-p
+   remote-dir my/grip-remote-go-grip-command))
 
 (defun my/grip--query-remote-version (remote-dir)
   "Return the remote go-grip version string for REMOTE-DIR, or nil."
@@ -300,54 +274,16 @@ A bare command name is assumed to be resolvable through the remote PATH."
     port))
 
 (defun my/grip--start-tunnel (md-dir local-port remote-port)
-  "Start an SSH tunnel for MD-DIR from LOCAL-PORT to REMOTE-PORT."
-  (let* ((spec (my/grip--ssh-spec md-dir))
-         (host (nth 0 spec))
-         (user (nth 1 spec))
-         (port (nth 2 spec))
-         (buffer (generate-new-buffer " *grip-tunnel*"))
-         (name (my/grip--unique-process-name "grip-tunnel"))
-         (default-directory temporary-file-directory)
-         (args (append
-                (list "ssh" "-N"
-                      "-o" "BatchMode=yes"
-                      "-o" "ExitOnForwardFailure=yes"
-                      "-o" "ConnectTimeout=5"
-                      "-o" "ServerAliveInterval=30"
-                      "-o" "ServerAliveCountMax=3")
-                (when port
-                  (list "-p" (format "%s" port)))
-                (when (and user (not (string-empty-p user)))
-                  (list "-l" user))
-                (list "-L"
-                      (format "127.0.0.1:%d:127.0.0.1:%d"
-                              local-port remote-port)
-                      host))))
-    ;; Do NOT add -o ClearAllForwardings=yes: it clears command-line -L
-    ;; forwardings as well, and the tunnel silently fails.
-    (condition-case err
-        (apply #'start-process name buffer args)
-      (error
-       (kill-buffer buffer)
-       (signal (car err) (cdr err))))))
-
-(defun my/grip--wait-local-port (port timeout tunnel)
-  "Wait until 127.0.0.1:PORT accepts connections, up to TIMEOUT seconds.
-Stop early if TUNNEL exits."
-  (let ((deadline (+ (float-time) timeout))
-        ok)
-    (while (and (not ok)
-                (< (float-time) deadline)
-                (or (null tunnel) (process-live-p tunnel)))
-      (condition-case nil
-          (let ((probe (open-network-stream
-                        (my/grip--unique-process-name "grip-local-probe")
-                        nil "127.0.0.1" port)))
-            (delete-process probe)
-            (setq ok t))
-        (error
-         (accept-process-output nil 0.2))))
-    ok))
+  "Start an SSH tunnel for MD-DIR from LOCAL-PORT to REMOTE-PORT.
+Return a `tramp-ssh-tunnel' handle."
+  (tramp-ssh-open-tunnel
+   md-dir
+   :direction 'local
+   :local-port local-port
+   :remote-port remote-port
+   :timeout my/grip-remote-port-map-timeout
+   :shared nil
+   :name-prefix "grip-tunnel"))
 
 ;;; Lifecycle.
 
@@ -375,65 +311,125 @@ Stop early if TUNNEL exits."
   (remove-hook 'kill-buffer-hook #'grip-stop-preview t)
   (remove-hook 'kill-emacs-hook #'grip-stop-preview t))
 
-(defun my/grip--session-for (proc)
-  "Return the session entry associated with PROC, or nil."
+(defun my/grip--session-for (object)
+  "Return the session entry associated with OBJECT, or nil.
+OBJECT may be a `tramp-ssh-tunnel' handle, a guard process, or the
+remote go-grip process."
   (let (found)
     (dolist (session my/grip--port-map-sessions)
-      (when (or (eq proc (nth 1 session))
-                (eq proc (nth 2 session)))
+      (when (or (eq object (nth 1 session))
+                (eq object (nth 2 session))
+                (eq object (nth 3 session)))
         (setq found session)))
     found))
 
-(defun my/grip--port-map-sentinel (proc event)
-  "Clean up a port-map session when PROC exits unexpectedly."
+(defun my/grip--session-buffer (session)
+  "Return SESSION's live buffer, or nil."
+  (let ((buffer (nth 0 session)))
+    (when (buffer-live-p buffer) buffer)))
+
+(defun my/grip--port-map-remote-sentinel (proc event)
+  "Clean up a port-map session when remote go-grip PROC exits."
   (when (memq (process-status proc) '(exit signal))
     (let ((session (my/grip--session-for proc)))
       (when session
-        (let ((buffer (nth 0 session)))
-          (if (buffer-live-p buffer)
-              (unless (buffer-local-value
-                       'my/grip--port-map-stopping buffer)
-                (message "grip port-map: %s %s; cleaning up"
-                         (process-name proc) event)
-                (with-current-buffer buffer
-                  (my/grip--stop-port-map)))
-            (ignore-errors (delete-process (nth 1 session)))
-            (ignore-errors (delete-process (nth 2 session)))
-            (setq my/grip--port-map-sessions
-                  (delq session my/grip--port-map-sessions))))))))
+        (if-let* ((buffer (my/grip--session-buffer session)))
+            (with-current-buffer buffer
+              (unless my/grip--port-map-stopping
+                (message "grip port-map: remote go-grip %s; cleaning up"
+                         event)
+                (my/grip--teardown-port-map event)))
+          (ignore-errors (tramp-ssh-tunnel-close (nth 1 session)))
+          (when (processp (nth 2 session))
+            (ignore-errors (delete-process (nth 2 session))))
+          (setq my/grip--port-map-sessions
+                (delq session my/grip--port-map-sessions)))))))
+
+(defun my/grip--port-map-tunnel-watch (tunnel event)
+  "Clean up the port-map session when TUNNEL dies unexpectedly."
+  (let ((session (my/grip--session-for tunnel)))
+    (when session
+      (if-let* ((buffer (my/grip--session-buffer session)))
+          (with-current-buffer buffer
+            (unless (or my/grip--port-map-stopping
+                        (let ((guard (nth 2 session)))
+                          (and (processp guard)
+                               (process-get guard 'my/grip-guard-disarmed))))
+              (message "grip port-map: tunnel %s; cleaning up" event)
+              (my/grip--teardown-port-map event)))
+        (ignore-errors (tramp-ssh-tunnel-close tunnel))
+        (when (processp (nth 2 session))
+          (ignore-errors (delete-process (nth 2 session))))
+        (ignore-errors (my/grip--delete-process-and-buffer (nth 3 session)))
+        (setq my/grip--port-map-sessions
+              (delq session my/grip--port-map-sessions))))))
+
+(defun my/grip--port-map-guard-sentinel (proc event)
+  "Handle upstream deletion of the port-map guard process PROC."
+  (unless (process-get proc 'my/grip-guard-disarmed)
+    (let ((buffer (process-get proc 'my/grip-buffer)))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (unless my/grip--port-map-stopping
+            (message "grip port-map: guard %s; cleaning up" event)
+            (my/grip--teardown-port-map event)))))))
+
+(defun my/grip--teardown-port-map (&optional event)
+  "Stop the current buffer's port-map preview exactly once.
+EVENT is only used in the stop message."
+  (when (and (not my/grip--port-map-stopping)
+             my/grip--port-map-active)
+    (let ((session (assq (current-buffer) my/grip--port-map-sessions))
+          (tunnel my/grip--port-map-tunnel)
+          (guard my/grip--port-map-guard)
+          (remote my/grip--port-map-remote-process))
+      (setq my/grip--port-map-stopping t)
+      (unwind-protect
+          (progn
+            (my/grip--remove-port-map-hooks)
+            (when tunnel
+              (tramp-ssh-tunnel-remove-watch
+               tunnel #'my/grip--port-map-tunnel-watch)
+              (tramp-ssh-tunnel-close tunnel))
+            (when (processp guard)
+              (process-put guard 'my/grip-guard-disarmed t)
+              (when (process-live-p guard)
+                (delete-process guard)))
+            (ignore-errors
+              (my/grip--delete-process-and-buffer remote))
+            (setq my/grip--port-map-active nil
+                  my/grip--port-map-tunnel nil
+                  my/grip--port-map-guard nil
+                  my/grip--port-map-remote-process nil
+                  my/grip--port-map-remote-port nil
+                  my/grip--port-map-local-port nil
+                  grip--process nil
+                  grip--preview-file nil
+                  grip--preview-directory nil
+                  grip--port 6418)
+            (when session
+              (setq my/grip--port-map-sessions
+                    (delq session my/grip--port-map-sessions)))
+            (message "grip port-map: preview stopped%s"
+                     (if event (format " (%s)" event) "")))
+        (setq my/grip--port-map-stopping nil)))))
 
 (defun my/grip--stop-port-map ()
   "Stop the current buffer's port-map preview."
-  (let ((session (assq (current-buffer) my/grip--port-map-sessions)))
-    (setq my/grip--port-map-stopping t)
-    (unwind-protect
-        (progn
-          (my/grip--remove-port-map-hooks)
-          (ignore-errors
-            (my/grip--delete-process-and-buffer my/grip--port-map-tunnel))
-          (ignore-errors
-            (my/grip--delete-process-and-buffer
-             my/grip--port-map-remote-process))
-          (setq my/grip--port-map-active nil
-                my/grip--port-map-tunnel nil
-                my/grip--port-map-remote-process nil
-                my/grip--port-map-remote-port nil
-                my/grip--port-map-local-port nil
-                grip--process nil
-                grip--preview-file nil
-                grip--preview-directory nil
-                grip--port 6418)
-          (when session
-            (setq my/grip--port-map-sessions
-                  (delq session my/grip--port-map-sessions)))
-          (message "grip port-map: preview stopped"))
-      (setq my/grip--port-map-stopping nil))))
+  (my/grip--teardown-port-map 'stop))
 
 (defun my/grip--cleanup-all-port-map-sessions ()
   "Kill all port-map processes.  Added to the global `kill-emacs-hook'."
-  (dolist (session my/grip--port-map-sessions)
-    (ignore-errors (delete-process (nth 1 session)))
-    (ignore-errors (delete-process (nth 2 session))))
+  (dolist (session (copy-sequence my/grip--port-map-sessions))
+    (let ((tunnel (nth 1 session))
+          (guard (nth 2 session))
+          (remote (nth 3 session)))
+      (when tunnel
+        (ignore-errors (tramp-ssh-tunnel-close tunnel)))
+      (when (processp guard)
+        (process-put guard 'my/grip-guard-disarmed t)
+        (ignore-errors (delete-process guard)))
+      (ignore-errors (my/grip--delete-process-and-buffer remote))))
   (setq my/grip--port-map-sessions nil))
 
 (add-hook 'kill-emacs-hook #'my/grip--cleanup-all-port-map-sessions)
@@ -471,33 +467,47 @@ MD-DIR is the directory of the current remote buffer."
 
 (defun my/grip--activate-port-map (md-file remote-proc tunnel
                                            remote-port local-port)
-  "Record an established port-map session for the current buffer."
+  "Record an established port-map session for the current buffer.
+TUNNEL is a `tramp-ssh-tunnel' handle.  `grip--process' is set to a
+dedicated guard pipe process so upstream delete/stop paths never touch
+the SSH master."
   (setq my/grip--port-map-active t
         my/grip--port-map-remote-process remote-proc
         my/grip--port-map-tunnel tunnel
         my/grip--port-map-remote-port remote-port
         my/grip--port-map-local-port local-port
         grip--command 'go-grip
-        grip--process tunnel
         grip--port local-port
         grip--preview-file md-file)
   (setq-local grip-preview-host "127.0.0.1")
-  (push (list (current-buffer) tunnel remote-proc)
+  (let ((guard (make-pipe-process
+                :name (my/grip--unique-process-name "grip-guard")
+                :noquery t)))
+    (process-put guard 'my/grip-buffer (current-buffer))
+    (set-process-sentinel guard #'my/grip--port-map-guard-sentinel)
+    (setq my/grip--port-map-guard guard
+          grip--process guard))
+  (tramp-ssh-tunnel-add-watch tunnel #'my/grip--port-map-tunnel-watch)
+  (push (list (current-buffer) tunnel my/grip--port-map-guard remote-proc)
         my/grip--port-map-sessions)
-  (set-process-sentinel tunnel #'my/grip--port-map-sentinel)
-  (set-process-sentinel remote-proc #'my/grip--port-map-sentinel)
+  (set-process-sentinel remote-proc #'my/grip--port-map-remote-sentinel)
   (my/grip--install-port-map-hooks))
 
 (defun my/grip--abort-port-map (tunnel remote-proc)
-  "Tear down a partially started port-map preview."
+  "Tear down a partially started port-map preview.
+TUNNEL is a `tramp-ssh-tunnel' handle or nil."
   (let ((my/grip--port-map-stopping t))
-    (ignore-errors (my/grip--delete-process-and-buffer tunnel))
+    (when tunnel
+      (tramp-ssh-tunnel-remove-watch
+       tunnel #'my/grip--port-map-tunnel-watch)
+      (ignore-errors (tramp-ssh-tunnel-close tunnel)))
     (ignore-errors (my/grip--delete-process-and-buffer remote-proc))
     (my/grip--remove-port-map-hooks)
     (setq my/grip--port-map-sessions
           (assq-delete-all (current-buffer) my/grip--port-map-sessions))
     (setq my/grip--port-map-active nil
           my/grip--port-map-tunnel nil
+          my/grip--port-map-guard nil
           my/grip--port-map-remote-process nil
           my/grip--port-map-remote-port nil
           my/grip--port-map-local-port nil
@@ -533,11 +543,6 @@ MD-DIR is the directory of the current remote buffer."
           (setq local-port (my/grip--find-free-local-port))
           (setq tunnel
                 (my/grip--start-tunnel md-dir local-port remote-port))
-          (unless (my/grip--wait-local-port
-                   local-port my/grip-remote-port-map-timeout tunnel)
-            (user-error "grip port-map: SSH tunnel not ready: %s"
-                        (or (my/grip--process-output tunnel)
-                            "no output")))
           (my/grip--activate-port-map md-file remote-proc tunnel
                                       remote-port local-port)
           (let ((grip-real-time-refresh nil))
@@ -549,7 +554,7 @@ MD-DIR is the directory of the current remote buffer."
 (defun my/grip--start-port-map ()
   "Start or keep the current buffer's port-map preview."
   (if (and my/grip--port-map-active
-           (process-live-p my/grip--port-map-tunnel)
+           (tramp-ssh-tunnel-live-p my/grip--port-map-tunnel)
            (process-live-p my/grip--port-map-remote-process))
       (message "grip port-map: preview already running")
     (when my/grip--port-map-active
@@ -624,16 +629,14 @@ buffer-local value for the current buffer."
      'port-map)
    arg))
 
-(defun my/grip--remote-deploy-path (remote-prefix)
+(defun my/grip--remote-deploy-path (remote-dir)
   "Return the TRAMP path where go-grip should be deployed."
-  (let ((command my/grip-remote-go-grip-command))
-    (cond
-     ((string-prefix-p "~" command)
-      (expand-file-name (concat remote-prefix command)))
-     ((file-name-absolute-p command)
-      (concat remote-prefix command))
-     (t
-      (expand-file-name (concat remote-prefix "~/.local/bin/go-grip"))))))
+  (or (tramp-ssh-remote-command-file
+       remote-dir my/grip-remote-go-grip-command)
+      (tramp-ssh-remote-name
+       remote-dir
+       (concat (tramp-ssh-remote-home remote-dir)
+               "/.local/bin/go-grip"))))
 
 (defun my/grip-deploy-remote-go-grip ()
   "Copy the local go-grip binary to the current TRAMP host."
@@ -644,10 +647,9 @@ buffer-local value for the current buffer."
                          (and (file-remote-p default-directory)
                               default-directory)
                          (user-error "Not in a TRAMP buffer")))
-         (remote-prefix (file-remote-p remote-dir))
          (local-bin (or (executable-find "go-grip")
                         (expand-file-name "~/go/bin/go-grip")))
-         (remote-bin (my/grip--remote-deploy-path remote-prefix)))
+         (remote-bin (my/grip--remote-deploy-path remote-dir)))
     (unless (file-executable-p local-bin)
       (user-error "Local go-grip not found: %s" local-bin))
     (let ((local-version (my/grip--local-go-grip-version)))

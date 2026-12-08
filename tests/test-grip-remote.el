@@ -162,5 +162,104 @@
                    'my/grip-remote-preview-backend (current-buffer))
                   'staging)))))
 
+(ert-deftest my-grip-start-tunnel-delegates ()
+  (let ((captured nil))
+    (cl-letf (((symbol-function 'tramp-ssh-open-tunnel)
+               (lambda (path &rest args)
+                 (setq captured (cons path args))
+                 'fake-tunnel)))
+      (should (eq (my/grip--start-tunnel "/ssh:example:/tmp/" 9000 80)
+                  'fake-tunnel))
+      (should (equal (car captured) "/ssh:example:/tmp/"))
+      (should (eq (plist-get (cdr captured) :direction) 'local))
+      (should (= (plist-get (cdr captured) :local-port) 9000))
+      (should (= (plist-get (cdr captured) :remote-port) 80))
+      (should-not (plist-get (cdr captured) :shared)))))
+
+(ert-deftest my-grip-teardown-port-map-once ()
+  (with-temp-buffer
+    (let* ((guard (make-pipe-process
+                   :name (my/grip--unique-process-name "grip-test-guard")
+                   :noquery t))
+           (tunnel 'fake-tunnel)
+           (close-count 0)
+           (remove-count 0)
+           (my/grip--port-map-sessions
+            (list (list (current-buffer) tunnel guard nil))))
+      (unwind-protect
+          (progn
+            (setq-local my/grip--port-map-active t
+                        my/grip--port-map-tunnel tunnel
+                        my/grip--port-map-guard guard
+                        my/grip--port-map-remote-process nil
+                        my/grip--port-map-remote-port 80
+                        my/grip--port-map-local-port 9000
+                        grip--process guard
+                        grip--port 9000)
+            (process-put guard 'my/grip-buffer (current-buffer))
+            (cl-letf (((symbol-function 'tramp-ssh-tunnel-p)
+                       (lambda (object) (and object t)))
+                      ((symbol-function 'tramp-ssh-tunnel-remove-watch)
+                       (lambda (&rest _) (setq remove-count (1+ remove-count))))
+                      ((symbol-function 'tramp-ssh-tunnel-close)
+                       (lambda (&rest _) (setq close-count (1+ close-count)))))
+              (my/grip--teardown-port-map 'test)
+              (my/grip--teardown-port-map 'again))
+            (should (= close-count 1))
+            (should (= remove-count 1))
+            (should-not (process-live-p guard))
+            (should-not my/grip--port-map-active)
+            (should-not my/grip--port-map-tunnel)
+            (should-not my/grip--port-map-guard)
+            (should-not grip--process)
+            (should-not my/grip--port-map-sessions))
+        (when (process-live-p guard)
+          (delete-process guard))))))
+
+(ert-deftest my-grip-guard-sentinel-tears-down ()
+  (with-temp-buffer
+    (let* ((guard (make-pipe-process
+                   :name (my/grip--unique-process-name "grip-test-guard")
+                   :noquery t))
+           (tunnel 'fake-tunnel)
+           (close-count 0)
+           (my/grip--port-map-sessions
+            (list (list (current-buffer) tunnel guard nil))))
+      (unwind-protect
+          (progn
+            (setq-local my/grip--port-map-active t
+                        my/grip--port-map-tunnel tunnel
+                        my/grip--port-map-guard guard)
+            (process-put guard 'my/grip-buffer (current-buffer))
+            (cl-letf (((symbol-function 'tramp-ssh-tunnel-p)
+                       (lambda (object) (and object t)))
+                      ((symbol-function 'tramp-ssh-tunnel-remove-watch)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'tramp-ssh-tunnel-close)
+                       (lambda (&rest _) (setq close-count (1+ close-count)))))
+              (my/grip--port-map-guard-sentinel guard "killed\n"))
+            (should (= close-count 1))
+            (should-not my/grip--port-map-active))
+        (when (process-live-p guard)
+          (delete-process guard))))))
+
+(ert-deftest my-grip-tunnel-watch-tears-down ()
+  (with-temp-buffer
+    (let* ((tunnel 'fake-tunnel)
+           (close-count 0)
+           (my/grip--port-map-sessions
+            (list (list (current-buffer) tunnel nil nil))))
+      (setq-local my/grip--port-map-active t
+                  my/grip--port-map-tunnel tunnel)
+      (cl-letf (((symbol-function 'tramp-ssh-tunnel-p)
+                 (lambda (object) (and object t)))
+                ((symbol-function 'tramp-ssh-tunnel-remove-watch)
+                 (lambda (&rest _) nil))
+                ((symbol-function 'tramp-ssh-tunnel-close)
+                 (lambda (&rest _) (setq close-count (1+ close-count)))))
+        (my/grip--port-map-tunnel-watch tunnel "killed\n"))
+      (should (= close-count 1))
+      (should-not my/grip--port-map-active))))
+
 (provide 'test-grip-remote)
 ;;; test-grip-remote.el ends here

@@ -36,8 +36,6 @@
 (declare-function my/grip--start-tunnel "init-grip-remote"
                   (md-dir local-port remote-port))
 (declare-function my/grip--stop-port-map "init-grip-remote" ())
-(declare-function my/grip--wait-local-port "init-grip-remote"
-                  (port timeout tunnel))
 (declare-function my/grip--wait-remote-port "init-grip-remote" (proc timeout))
 
 (defvar grip-command)
@@ -759,10 +757,6 @@ BASE；若该文件存在则优先按 BASE 解析，否则回退到文件系统�
           (setq local-port (my/grip--find-free-local-port))
           (setq tunnel
                 (my/grip--start-tunnel md-dir local-port remote-port))
-          (unless (my/grip--wait-local-port
-                   local-port my/grip-remote-port-map-timeout tunnel)
-            (user-error "grip preview: SSH tunnel 未就绪: %s"
-                        (or (my/grip--process-output tunnel) "no output")))
           (my/grip--activate-port-map doc remote-proc tunnel
                                       remote-port local-port)
           (add-hook 'after-change-functions
