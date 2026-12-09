@@ -36,7 +36,7 @@
   (require 'gptel-openai)
   (require 'gptel-ollama)
 
-  (setq gptel-model 'google/gemini-2.5-flash)
+  (setq gptel-model 'deepseek-flash)
 
   (setq gptel-log-level 'info)
   )
