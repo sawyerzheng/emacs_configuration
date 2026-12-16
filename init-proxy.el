@@ -15,7 +15,7 @@
 (defun get-my-http-proxy ()
   "retrieve proxy value, depending on if current machine is windows sub linux"
   (if my/proxy-use-remote-p
-      "http://home.zhenglei.site:17890"
+      "http://home.zhenglei.site:17894"
     "http://localhost:7890"))
 
 (defun toggle-proxy ()
@@ -55,7 +55,7 @@
 (defun enable-proxy-remote ()
   (interactive)
   (let ((proxy))
-    (setq proxy "http://home.zhenglei.site:17890")
+    (setq proxy "http://home.zhenglei.site:17894")
     (setenv "http_proxy" proxy)
     (setenv "https_proxy" proxy)
     (message "env http_proxy is %s now" proxy))
