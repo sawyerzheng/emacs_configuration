@@ -55,6 +55,9 @@
              '(".env.example\\'" . conf-mode))
 (add-to-list 'auto-mode-alist
              '(".envrc\\'" . conf-mode))
+;; for zsh
+(add-to-list 'auto-mode-alist
+             '(".zshrc\\'" . shell-script-mode))
 
 (use-package markdown-mode
   :if (not my/doom-p)
