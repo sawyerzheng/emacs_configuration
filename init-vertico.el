@@ -1,4 +1,11 @@
-;; -*- coding: utf-8; -*-
+;;; init-vertico.el --- Vertico configuration -*- coding: utf-8; -*-
+
+;;; Commentary:
+;;
+;; Vertico completion configuration.
+
+;;; Code:
+
 (use-package vertico
   :commands (vertico-mode)
   :init
@@ -95,7 +102,8 @@
 ;; 导致 consult/vertico 的远程目录候选显示 remote 图标而不是本地目录图标。
 ;; 远程目录按名称匹配本地目录图标；不做远端文件系统查询。
 (defun my/nerd-icons-remote-dir-icon-a (orig dir &rest arg-overrides)
-  "远程目录按名称显示普通文件夹图标，不使用统一的 remote 图标。"
+  "远程目录按名称显示普通文件夹图标，不使用统一的 remote 图标.
+ORIG 是原函数，DIR 与 ARG-OVERRIDES 原样透传."
   (let* ((dir (or dir default-directory "/"))
          (remote-dir-p (or (file-remote-p dir)
                            (and (not (file-name-absolute-p dir))
@@ -117,3 +125,5 @@
 
 
 (provide 'init-vertico)
+
+;;; init-vertico.el ends here
