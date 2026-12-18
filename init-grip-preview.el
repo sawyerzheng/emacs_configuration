@@ -900,11 +900,14 @@ BASE；若该文件存在则优先按 BASE 解析，否则回退到文件系统�
 
 ;;; 注册
 
+;; `my/grip-preview--start-advice' 处理非文件/未保存/远程临时文档，必须始终比
+;; remote 包装更外层（depth 更小）；否则先加载 remote 后，未保存远程文件会先
+;; 进入 port-map 分支而绕过临时文档生成。
 (with-eval-after-load 'grip-mode
   (unless (advice-member-p #'my/grip-preview--start-advice
                            'grip-start-preview)
     (advice-add 'grip-start-preview :around
-                #'my/grip-preview--start-advice))
+                #'my/grip-preview--start-advice '((depth . -20))))
   (unless (advice-member-p #'my/grip-preview--refresh-advice
                            'grip--refresh)
     (advice-add 'grip--refresh :around
@@ -912,9 +915,10 @@ BASE；若该文件存在则优先按 BASE 解析，否则回退到文件系统�
   (unless (advice-member-p #'my/grip-preview--stop-advice
                            'grip-stop-preview)
     (advice-add 'grip-stop-preview :around
-                #'my/grip-preview--stop-advice)))
+                #'my/grip-preview--stop-advice '((depth . -20)))))
 
-(when (fboundp 'my/grip--stop-port-map)
+;; 无论 preview 与 remote 哪个先加载，都在 remote 就绪后安装 port-map 清理 advice。
+(with-eval-after-load 'init-grip-remote
   (unless (advice-member-p #'my/grip-preview--stop-port-map-advice
                            'my/grip--stop-port-map)
     (advice-add 'my/grip--stop-port-map :around

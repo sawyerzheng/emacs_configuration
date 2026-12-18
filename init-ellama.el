@@ -42,10 +42,12 @@
     (setq ellama-sessions-directory (expand-file-name "ellama-sessions" no-littering-var-directory)))
 
 
-  (setopt ellama-language "汉语")
+  ;; `setopt' 宏展开会加载 cus-edit（启动实测约 45ms）；这些选项均无自定义
+  ;; :set 函数，改在 ellama 加载后的 :config 中用 setq 设置。
+  (setq ellama-language "汉语")
   ;; could be llm-openai for example
-  (setopt ellama-provider my/llm-provider-deepseek-chat)
-  (setopt ellama-providers
+  (setq ellama-provider my/llm-provider-deepseek-chat)
+  (setq ellama-providers
           (list (cons "kimi" my/llm-provider-kimi)
                 (cons "gpu" my/llm-provider-gpu)
                 ;; (cons "siliconflow-deepseek-v3" my/llm-provider-siliconflow-deepseek-v3)
@@ -61,10 +63,14 @@
                 (cons "openrouter-nemo3ultra-free" my/llm-provider-openrouter-nemo3ultra-free)
                 (cons "lightllm-deepseek-v4-flash" my/llm-provider-lightllm-deepseek-v4-flash)))
 
-  ;; (setopt ellama-naming-provider my/llm-provider)
-  (setopt ellama-naming-scheme 'ellama-generate-name-by-llm)
-  ;; (setopt ellama-translation-provider my/llm-provider)
-  (setopt ellama-keymap-prefix "C-c i A")
+  ;; (setq ellama-naming-provider my/llm-provider)
+  (setq ellama-naming-scheme 'ellama-generate-name-by-llm)
+  ;; (setq ellama-translation-provider my/llm-provider)
+  (setq ellama-keymap-prefix "C-c i A")
+  ;; `ellama-keymap-prefix' 的自定义 :set 会调用 `ellama-setup-keymap' 绑定
+  ;; 全局前缀键；改用 setq 绕开 cus-edit 后，需要显式调用一次保持原行为。
+  (when (fboundp 'ellama-setup-keymap)
+    (ellama-setup-keymap))
   (with-eval-after-load 'which-key
     (which-key-add-keymap-based-replacements ellama-command-map
       "a" "ellma ask"))

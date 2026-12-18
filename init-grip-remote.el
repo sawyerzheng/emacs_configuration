@@ -593,15 +593,13 @@ TUNNEL is a `tramp-ssh-tunnel' handle or nil."
     (apply orig args)))
 
 (with-eval-after-load 'grip-mode
+  ;; depth -10：位于 preview 包装（depth -20）内层，保证临时文档分支先执行。
   (unless (advice-member-p #'my/grip-start-preview-advice 'grip-start-preview)
     (advice-add 'grip-start-preview :around
-                #'my/grip-start-preview-advice))
+                #'my/grip-start-preview-advice '((depth . -10))))
   (unless (advice-member-p #'my/grip-stop-preview-advice 'grip-stop-preview)
     (advice-add 'grip-stop-preview :around
-                #'my/grip-stop-preview-advice))
-  (when (boundp 'markdown-mode-command-map)
-    (define-key markdown-mode-command-map (kbd "G")
-                #'my/grip-toggle-remote-preview-backend)))
+                #'my/grip-stop-preview-advice '((depth . -10)))))
 
 ;;; Toggle and diagnostics.
 

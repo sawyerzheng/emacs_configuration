@@ -27,7 +27,7 @@
 ;; The server is pure Elisp (make-network-process), runs inside Emacs,
 ;; binds 127.0.0.1 only, and serves only `org-attach-id-dir'.
 
-(require 'url-util)
+;; url-util 仅在第一次 HTTP 请求处理时按需加载，避免启动时加载 url-parse 等（约 66ms）。
 
 (defvar my/org-attach-http-port 8642
   "Port of the org attachment preview server.")
@@ -58,6 +58,7 @@
   (ignore-errors (delete-process proc)))
 
 (defun my/org-attach-http--handle (proc request)
+  (require 'url-util)
   (let* ((line (car (split-string request "\r\n")))
          (parts (split-string line " "))
          (method (nth 0 parts))
@@ -164,10 +165,25 @@
     (apply fn args)))
 
 (with-eval-after-load 'grip-mode
+  ;; 远程预览实现依赖 tramp/tramp-ssh（启动时直接 require 约 150ms），
+  ;; 与 grip-mode 一起延迟到实际使用 Markdown 预览时再加载。
+  (require 'init-grip-remote)
+  (require 'init-grip-preview)
   (unless (advice-member-p #'my/grip-org-to-md-advice 'grip-org-to-md)
     (advice-add 'grip-org-to-md :around #'my/grip-org-to-md-advice)))
 
-(require 'init-grip-remote)
-(require 'init-grip-preview)
+;; 延迟实现文件后，保留首次开启 grip-mode 前可直接 M-x 调用的入口。
+(autoload 'my/grip-refresh-preview "init-grip-preview" nil t)
+(autoload 'my/grip-preview-buffer "init-grip-preview" nil t)
+(autoload 'my/grip-toggle-remote-preview-backend "init-grip-remote" nil t)
+(autoload 'my/grip-deploy-remote-go-grip "init-grip-remote" nil t)
+(autoload 'my/grip-remote-clear-cache "init-grip-remote" nil t)
+(autoload 'my/grip-remote-diagnose "init-grip-remote" nil t)
+
+;; Markdown 的远程预览切换键在首次 grip-mode 启用前也保持可用。
+(with-eval-after-load 'markdown-mode
+  (when (boundp 'markdown-mode-command-map)
+    (define-key markdown-mode-command-map (kbd "G")
+                #'my/grip-toggle-remote-preview-backend)))
 
 (provide 'init-grip)

@@ -46,7 +46,12 @@
 	(not (string= (shell-command-to-string "pgrep qtile") "")))))
 
 (defvar my/linux-vm-p
-  (eq 0 (call-process-shell-command "grep -q \"^flags.*\ hypervisor\ \"  /proc/cpuinfo")))
+  ;; 直接读 /proc/cpuinfo，避免启动时 fork shell 执行 grep。
+  (ignore-errors
+    (with-temp-buffer
+      (insert-file-contents "/proc/cpuinfo")
+      (goto-char (point-min))
+      (re-search-forward "^flags.* hypervisor " nil t))))
 
 (defvar my/terminal-p
   (not (display-graphic-p)))
@@ -72,11 +77,15 @@
 ;;     (let* ((raw-str (shell-command-to-string "lsb_release -sd")))
 ;;       (car (split-string raw-str "\"" t "\"")))))
 (defun my/get-linux-distro ()
-  "from lsb_release"
+  "从 /etc/os-release 第一行读取发行版名（避免启动时 fork shell）。"
   (interactive)
   (when (eq system-type 'gnu/linux)
-    (let* ((raw-str (shell-command-to-string "cat /etc/os-release | head -n 1 |grep -P '(?<=\")[[:alnum:] ]+' -o")))
-      (string-trim raw-str))))
+    (ignore-errors
+      (with-temp-buffer
+        (insert-file-contents "/etc/os-release")
+        (goto-char (point-min))
+        (when (re-search-forward "^[^=]+=\"\\([^\"]*\\)\"" (line-end-position) t)
+          (match-string 1))))))
 
 
 (defvar my/arch-p
@@ -771,6 +780,27 @@ This version uses cl-loop for cleaner property handling."
   (when (file-exists-p file)
     (load-file file)))
 
-(my/elisp-load-file-existsp "~/org/private/gptel-setup.el")
+(defvar my/gptel-setup-loaded nil
+  "私有 gptel-setup.el 是否已加载。")
+
+(defun my/load-gptel-setup (&optional force)
+  "加载 ~/org/private/gptel-setup.el；交互调用或 FORCE 非 nil 时强制重载。"
+  (interactive "P")
+  (when (or force (called-interactively-p 'interactive)
+            (not my/gptel-setup-loaded))
+    (let ((file (expand-file-name "~/org/private/gptel-setup.el")))
+      (when (file-exists-p file)
+        (load-file file)
+        (setq my/gptel-setup-loaded t)))))
+
+;; gptel-setup.el 没有 lexical-binding cookie，加载时整文件宏展开约耗时 50ms；
+;; 它定义 API key 变量与 gptel/llm/minuet/emigo/telega 配置，需在相关 feature
+;; 的 :config 使用前生效。启动空闲 1s 预加载，并在相关 feature 加载后尽早加载
+;; （eval-after-load 按注册顺序执行；若未来出现更早注册且依赖私有变量的回调，
+;; 需在该入口显式调用 `my/load-gptel-setup'）。
+(unless noninteractive
+  (run-with-idle-timer 1 nil #'my/load-gptel-setup))
+(dolist (feature '(gptel llm minuet ellama emigo telega magit-gptcommit))
+  (eval-after-load feature #'my/load-gptel-setup))
 
 (add-to-list 'load-path (expand-file-name "scimax" my/extra.d-dir))
