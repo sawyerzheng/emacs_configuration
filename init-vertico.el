@@ -91,4 +91,29 @@
   (setq enable-recursive-minibuffers t))
 
 
+;; `nerd-icons-icon-for-dir' 对 TRAMP 远程目录统一返回 `nf-cod-remote'，
+;; 导致 consult/vertico 的远程目录候选显示 remote 图标而不是本地目录图标。
+;; 远程目录按名称匹配本地目录图标；不做远端文件系统查询。
+(defun my/nerd-icons-remote-dir-icon-a (orig dir &rest arg-overrides)
+  "远程目录按名称显示普通文件夹图标，不使用统一的 remote 图标。"
+  (let* ((dir (or dir default-directory "/"))
+         (remote-dir-p (or (file-remote-p dir)
+                           (and (not (file-name-absolute-p dir))
+                                (file-remote-p default-directory)))))
+    (if remote-dir-p
+        (let* ((dirname (file-name-base (directory-file-name dir)))
+               (icon (nerd-icons-match-to-alist dirname nerd-icons-dir-icon-alist))
+               (args (cdr icon)))
+          (when arg-overrides
+            (setq args (append (list (car args)) arg-overrides (cdr args))))
+          (apply (car icon) args))
+      (apply orig dir arg-overrides))))
+
+(with-eval-after-load 'nerd-icons
+  (unless (advice-member-p #'my/nerd-icons-remote-dir-icon-a
+                           'nerd-icons-icon-for-dir)
+    (advice-add 'nerd-icons-icon-for-dir :around
+                #'my/nerd-icons-remote-dir-icon-a)))
+
+
 (provide 'init-vertico)
