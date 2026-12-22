@@ -84,9 +84,30 @@ Tunnel buffers are controlled by `tramp-ssh-debug'."
 (declare-function grip-org-to-md "grip-mode" (&rest _))
 (declare-function grip-stop-preview "grip-mode" ())
 (declare-function grip-start-preview "grip-mode" ())
+(declare-function grip-start-process "grip-mode" ())
 (declare-function grip-restart-preview "grip-mode" ())
 (declare-function grip--preview-1 "grip-mode" ())
 (declare-function grip--refresh "grip-mode" (&rest _))
+
+(define-error 'my/grip-dependency-error
+  "Missing or unusable grip dependency"
+  'user-error)
+
+(defun my/grip--signal-dependency-error (format-string &rest args)
+  "Signal `my/grip-dependency-error' with a formatted message."
+  (signal 'my/grip-dependency-error
+          (list (apply #'format format-string args))))
+
+(defun my/grip--abort-preview-mode ()
+  "Turn off `grip-mode' after a failed preview start."
+  (when (bound-and-true-p grip-mode)
+    (ignore-errors (grip-mode -1))))
+
+(defun my/grip--rethrow-error (err)
+  "Re-signal ERR, showing dependency errors as clean `user-error' messages."
+  (if (eq (car err) 'my/grip-dependency-error)
+      (user-error "%s" (cadr err))
+    (signal (car err) (cdr err))))
 
 (defvar grip-command)
 (defvar grip-preview-host)
@@ -219,23 +240,58 @@ A bare command name is assumed to be resolvable through the remote PATH."
                "go-grip v\\([0-9]+\\.[0-9]+\\.[0-9]+\\)" nil t)
           (match-string 1))))))
 
+(defun my/grip--require-local-command ()
+  "Signal a dependency error unless the configured local grip command exists."
+  (pcase grip-command
+    ('go-grip
+     (unless (executable-find "go-grip")
+       (my/grip--signal-dependency-error
+        "grip: local go-grip not found in PATH; install go-grip >= 0.11.0 with `go install github.com/chrishrb/go-grip@latest` and add `$(go env GOPATH)/bin` to PATH")))
+    ('grip
+     (unless (executable-find "grip")
+       (my/grip--signal-dependency-error
+        "grip: local grip not found in PATH; install it with `uv tool install git+https://github.com/joeyespo/grip`")))
+    ('mdopen
+     (unless (executable-find "mdopen")
+       (my/grip--signal-dependency-error
+        "grip: local mdopen not found in PATH; install mdopen and add it to PATH")))
+    ('auto
+     (unless (or (executable-find "mdopen")
+                 (executable-find "go-grip")
+                 (executable-find "grip"))
+       (my/grip--signal-dependency-error
+        "grip: no local preview command found in PATH (mdopen, go-grip, or grip); install go-grip with `go install github.com/chrishrb/go-grip@latest` and add `$(go env GOPATH)/bin` to PATH")))))
+
+(defun my/grip-start-process-advice (orig &rest args)
+  "Check local grip dependencies before starting a local preview process."
+  (condition-case err
+      (progn
+        (my/grip--require-local-command)
+        (apply orig args))
+    (my/grip-dependency-error
+     (my/grip--abort-preview-mode)
+     (my/grip--rethrow-error err))))
+
 (defun my/grip--check-remote-prerequisites (remote-dir)
-  "Signal a user error unless port-map can work for REMOTE-DIR."
+  "Signal a dependency error unless port-map can work for REMOTE-DIR."
   (unless (memq grip-command '(go-grip auto))
     (user-error
      "grip port-map: `grip-command' must be go-grip or auto (found: %s)"
      grip-command))
   (unless (executable-find "ssh")
-    (user-error "grip port-map: local ssh executable not found"))
+    (my/grip--signal-dependency-error
+     "grip port-map: local ssh not found in PATH; install an OpenSSH client to use remote preview"))
   (my/grip--ssh-spec remote-dir)
-  (unless (my/grip--remote-executable-p remote-dir)
-    (user-error "grip port-map: remote go-grip not found at %s"
-                my/grip-remote-go-grip-command))
-  (let ((version (my/grip--remote-version remote-dir)))
-    (unless (and version (version<= "0.11.0" version))
-      (user-error
-       "grip port-map: remote go-grip >= 0.11.0 required (found: %s)"
-       (or version "unknown")))))
+  (let ((remote-prefix (or (file-remote-p remote-dir) remote-dir)))
+    (unless (my/grip--remote-executable-p remote-dir)
+      (my/grip--signal-dependency-error
+       "grip port-map: remote go-grip not found at %s on %s; install go-grip >= 0.11.0 on the remote host (`go install github.com/chrishrb/go-grip@latest`), or run M-x my/grip-deploy-remote-go-grip to copy the local binary, or customize my/grip-remote-go-grip-command"
+       my/grip-remote-go-grip-command remote-prefix))
+    (let ((version (my/grip--remote-version remote-dir)))
+      (unless (and version (version<= "0.11.0" version))
+        (my/grip--signal-dependency-error
+         "grip port-map: remote go-grip >= 0.11.0 required (found: %s) on %s; install or upgrade it on the remote host (`go install github.com/chrishrb/go-grip@latest`), or run M-x my/grip-deploy-remote-go-grip"
+         (or version "unknown") remote-prefix)))))
 
 ;;; Process startup.
 
@@ -530,9 +586,9 @@ TUNNEL is a `tramp-ssh-tunnel' handle or nil."
         (progn
           (unless (file-remote-p remote-file)
             (user-error "grip port-map: not a remote file"))
+          (my/grip--check-remote-prerequisites remote-dir)
           (setq md-file (my/grip--port-map-target-file remote-dir)
                 md-dir (file-name-directory md-file))
-          (my/grip--check-remote-prerequisites md-dir)
           (message "grip port-map: starting remote go-grip on %s..."
                    (file-remote-p md-dir))
           (setq remote-proc
@@ -573,14 +629,16 @@ TUNNEL is a `tramp-ssh-tunnel' handle or nil."
     (condition-case err
         (my/grip--start-port-map)
       (error
-       (if my/grip-remote-port-map-fallback
+       (if (and my/grip-remote-port-map-fallback
+                (not (eq (car err) 'my/grip-dependency-error)))
            (progn
              (message
               "grip port-map failed: %s; falling back to staging"
               (error-message-string err))
              (let ((my/grip-remote-preview-backend 'staging))
                (apply orig args)))
-         (signal (car err) (cdr err))))))
+         (my/grip--abort-preview-mode)
+         (my/grip--rethrow-error err)))))
    (t
     (when my/grip--port-map-active
       (my/grip--stop-port-map))
@@ -599,7 +657,9 @@ TUNNEL is a `tramp-ssh-tunnel' handle or nil."
                 #'my/grip-start-preview-advice '((depth . -10))))
   (unless (advice-member-p #'my/grip-stop-preview-advice 'grip-stop-preview)
     (advice-add 'grip-stop-preview :around
-                #'my/grip-stop-preview-advice '((depth . -10)))))
+                #'my/grip-stop-preview-advice '((depth . -10))))
+  (unless (advice-member-p #'my/grip-start-process-advice 'grip-start-process)
+    (advice-add 'grip-start-process :around #'my/grip-start-process-advice)))
 
 ;;; Toggle and diagnostics.
 

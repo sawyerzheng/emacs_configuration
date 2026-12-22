@@ -27,6 +27,8 @@
 (declare-function grip--preview-1 "grip-mode" ())
 (declare-function grip--refresh "grip-mode" (&rest _))
 (declare-function my/grip--abort-port-map "init-grip-remote" (tunnel remote-proc))
+(declare-function my/grip--abort-preview-mode "init-grip-remote" ())
+(declare-function my/grip--rethrow-error "init-grip-remote" (err))
 (declare-function my/grip--activate-port-map "init-grip-remote"
                   (md-file remote-proc tunnel remote-port local-port))
 (declare-function my/grip--check-remote-prerequisites "init-grip-remote" (dir))
@@ -782,13 +784,15 @@ BASE；若该文件存在则优先按 BASE 解析，否则回退到文件系统�
       (condition-case err
           (my/grip-preview--start-remote base)
         (error
-         (if (bound-and-true-p my/grip-remote-port-map-fallback)
+         (if (and (bound-and-true-p my/grip-remote-port-map-fallback)
+                  (not (eq (car err) 'my/grip-dependency-error)))
              (progn
                (message
                 "grip preview: 远程预览失败: %s；回退到本地工作区"
                 (error-message-string err))
                (my/grip-preview--start-local))
-           (signal (car err) (cdr err))))))
+           (my/grip--abort-preview-mode)
+           (my/grip--rethrow-error err)))))
      (special
       (my/grip-preview--start-local))
      (t

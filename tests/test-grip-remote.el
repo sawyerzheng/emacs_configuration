@@ -11,6 +11,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'init-grip-remote)
+(require 'init-grip-preview)
 (require 'grip-mode)
 
 ;; Make the rpc test meaningful when tramp-rpc is on the load path.
@@ -150,6 +151,134 @@
         (should-error
          (my/grip-start-preview-advice (lambda (&rest _) nil))
          :type 'user-error)))))
+
+(ert-deftest my-grip-start-advice-dependency-error-no-fallback ()
+  (with-temp-buffer
+    (setq buffer-file-name "/ssh:example:/tmp/a.md")
+    (let ((my/grip-remote-preview-backend 'port-map)
+          (my/grip-remote-port-map-fallback t)
+          (called nil))
+      (cl-letf (((symbol-function 'my/grip--start-port-map)
+                 (lambda ()
+                   (my/grip--signal-dependency-error
+                    "remote go-grip missing; install it")))
+                ((symbol-function 'grip-stop-preview)
+                 (lambda () nil)))
+        (let ((err (should-error
+                    (my/grip-start-preview-advice
+                     (lambda (&rest _) (setq called 'staging)))
+                    :type 'user-error)))
+          (should-not called)
+          (should (string-match-p "remote go-grip missing"
+                                  (error-message-string err))))))))
+
+(ert-deftest my-grip-start-advice-local-missing-command ()
+  (let ((file (make-temp-file "grip-test-local-" nil ".md")))
+    (unwind-protect
+        (with-temp-buffer
+          (setq buffer-file-name file
+                major-mode 'markdown-mode)
+          (let ((grip-command 'go-grip)
+                (exec-path '("/nonexistent"))
+                (opened nil)
+                (grip--process nil)
+                (grip--port 6418)
+                (grip--preview-file nil))
+            (cl-letf (((symbol-function 'grip--browse-url)
+                       (lambda (url) (setq opened url)))
+                      ((symbol-function 'start-process)
+                       (lambda (&rest _) (error "start-process must not run"))))
+              (let ((err (should-error (grip-mode 1) :type 'user-error)))
+                (let ((message (error-message-string err)))
+                  (should (string-match-p "local go-grip not found" message))
+                  (should (string-match-p
+                           "go install github.com/chrishrb/go-grip@latest" message))))
+              (should-not opened)
+              (should-not grip--process)
+              (should-not (bound-and-true-p grip-mode))
+              (should-not (bound-and-true-p my/grip--preview-workspace)))))
+      (ignore-errors (delete-file file)))))
+
+(ert-deftest my-grip-start-advice-local-missing-command-special-buffer ()
+  (with-temp-buffer
+    (setq major-mode 'markdown-mode)
+    (let ((grip-command 'go-grip)
+          (exec-path '("/nonexistent"))
+          (opened nil)
+          (grip--process nil)
+          (grip--port 6418)
+          (grip--preview-file nil))
+      (cl-letf (((symbol-function 'grip--browse-url)
+                 (lambda (url) (setq opened url)))
+                ((symbol-function 'start-process)
+                 (lambda (&rest _) (error "start-process must not run"))))
+        (let ((err (should-error (grip-mode 1) :type 'user-error)))
+          (let ((message (error-message-string err)))
+            (should (string-match-p "local go-grip not found" message))
+            (should (string-match-p "go install github.com/chrishrb/go-grip@latest"
+                                    message))))
+        (should-not opened)
+        (should-not grip--process)
+        (should-not (bound-and-true-p grip-mode))
+        (should-not (bound-and-true-p my/grip--preview-workspace))))))
+
+(ert-deftest my-grip-preview-remote-dependency-error-no-fallback ()
+  (with-temp-buffer
+    (setq default-directory "/ssh:example:/tmp/"
+          major-mode 'markdown-mode)
+    (let ((my/grip-remote-preview-backend 'port-map)
+          (my/grip-remote-port-map-fallback t)
+          (called nil))
+      (cl-letf (((symbol-function 'my/grip-preview--start-remote)
+                 (lambda (_base)
+                   (my/grip--signal-dependency-error
+                    "remote go-grip missing; install it")))
+                ((symbol-function 'my/grip-preview--start-local)
+                 (lambda () (setq called 'local))))
+        (let ((err (should-error
+                    (my/grip-preview--start-advice (lambda (&rest _) nil))
+                    :type 'user-error)))
+          (should-not called)
+          (should (string-match-p "remote go-grip missing"
+                                  (error-message-string err))))))))
+
+(ert-deftest my-grip-check-remote-prerequisites-reports-install-hint ()
+  (let ((grip-command 'go-grip)
+        (my/grip-remote-go-grip-command "~/.local/bin/go-grip"))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (command)
+                 (and (equal command "ssh") "/usr/bin/ssh")))
+              ((symbol-function 'my/grip--ssh-spec)
+               (lambda (_) '("example" nil nil)))
+              ((symbol-function 'my/grip--remote-executable-p)
+               (lambda (_) nil)))
+      (let ((err (should-error
+                  (my/grip--check-remote-prerequisites "/ssh:example:/tmp/")
+                  :type 'user-error)))
+        (let ((message (error-message-string err)))
+          (should (string-match-p "remote go-grip not found" message))
+          (should (string-match-p
+                   "go install github.com/chrishrb/go-grip@latest" message))
+          (should (string-match-p "my/grip-deploy-remote-go-grip" message)))))))
+
+(ert-deftest my-grip-check-remote-prerequisites-old-version-hint ()
+  (let ((grip-command 'go-grip)
+        (my/grip-remote-go-grip-command "~/.local/bin/go-grip"))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (command)
+                 (and (equal command "ssh") "/usr/bin/ssh")))
+              ((symbol-function 'my/grip--ssh-spec)
+               (lambda (_) '("example" nil nil)))
+              ((symbol-function 'my/grip--remote-executable-p)
+               (lambda (_) t))
+              ((symbol-function 'my/grip--remote-version)
+               (lambda (_) "0.10.0")))
+      (let ((err (should-error
+                  (my/grip--check-remote-prerequisites "/ssh:example:/tmp/")
+                  :type 'user-error)))
+        (let ((message (error-message-string err)))
+          (should (string-match-p "remote go-grip >= 0.11.0 required" message))
+          (should (string-match-p "my/grip-deploy-remote-go-grip" message)))))))
 
 (ert-deftest my-grip-set-remote-backend ()
   (let ((my/grip-remote-preview-backend 'port-map))
